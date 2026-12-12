@@ -6,7 +6,7 @@
 #include <string.h>
 
 /* ---------------- Versao e auto-update ---------------- */
-#define APP_VERSION              "v1.0.1"
+#define APP_VERSION              "v1.0.2"
 #define GITHUB_API_HOST          L"api.github.com"
 #define GITHUB_LATEST_PATH       L"/repos/desenrolado-s/gpu-hotspot-limiter/releases/latest"
 #define RELEASE_ASSET_NAME       "gpu_hotspot_limiter.exe"
@@ -534,19 +534,14 @@ static int QueryOd8Limits(ADL_CONTEXT_HANDLE ctx, int adapterIdx,
         int rc = pADL2_Overdrive8_Init_SettingX2_Get(ctx, adapterIdx, &od8Caps, &numInitFeatures, &initList);
         if (rc == ADL_OK && initList && numInitFeatures > 0) {
             *outNumFeatures = numInitFeatures;
-            for (int i = 0; i < numInitFeatures; i++) {
-                if (initList[i].featureID == OD8_GFXCLK_FMAX) {
-                    *outMin     = initList[i].minValue;
-                    *outMax     = initList[i].maxValue;
-                    *outDefault = initList[i].defaultValue;
-                    break;
-                }
-            }
+            *outMin     = initList[OD8_GFXCLK_FMAX].minValue;
+            *outMax     = initList[OD8_GFXCLK_FMAX].maxValue;
+            *outDefault = initList[OD8_GFXCLK_FMAX].defaultValue;
+            printf("[DIAG] adapter %d: Init_SettingX2_Get OK (count=%d, feat0=%d min=%d max=%d def=%d)\n",
+                   adapterIdx, numInitFeatures, initList[0].featureID, *outMin, *outMax, *outDefault);
             free(initList);
             return (*outMin > 0 && *outDefault > 0) ? ADL_OK : -2;
         }
-        printf("[DIAG] adapter %d: Init_SettingX2_Get retornou rc=%d (list=%p, n=%d)\n",
-               adapterIdx, rc, (void*)initList, numInitFeatures);
         if (initList) free(initList);
     }
 
@@ -557,15 +552,12 @@ static int QueryOd8Limits(ADL_CONTEXT_HANDLE ctx, int adapterIdx,
         int rc = pADL2_Overdrive8_Init_Setting_Get(ctx, adapterIdx, &initDyn);
         if (rc == ADL_OK && initDyn.count > 0) {
             *outNumFeatures = initDyn.count;
-            int limit = (initDyn.count < 64) ? initDyn.count : 64;
-            for (int i = 0; i < limit; i++) {
-                if (initDyn.od8SettingTable[i].featureID == OD8_GFXCLK_FMAX) {
-                    *outMin     = initDyn.od8SettingTable[i].minValue;
-                    *outMax     = initDyn.od8SettingTable[i].maxValue;
-                    *outDefault = initDyn.od8SettingTable[i].defaultValue;
-                    break;
-                }
-            }
+            *outMin     = initDyn.od8SettingTable[OD8_GFXCLK_FMAX].minValue;
+            *outMax     = initDyn.od8SettingTable[OD8_GFXCLK_FMAX].maxValue;
+            *outDefault = initDyn.od8SettingTable[OD8_GFXCLK_FMAX].defaultValue;
+            printf("[DIAG] adapter %d: Init_Setting_Get OK (count=%d, feat0=%d min=%d max=%d def=%d)\n",
+                   adapterIdx, initDyn.count, initDyn.od8SettingTable[0].featureID,
+                   *outMin, *outMax, *outDefault);
             return (*outMin > 0 && *outDefault > 0) ? ADL_OK : -2;
         }
         printf("[DIAG] adapter %d: Init_Setting_Get retornou rc=%d (count=%d)\n",
