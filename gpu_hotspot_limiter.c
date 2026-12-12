@@ -7,7 +7,7 @@
 #include <string.h>
 
 /* ---------------- Versao e auto-update ---------------- */
-#define APP_VERSION              "v1.0.4"
+#define APP_VERSION              "v1.0.5"
 #define LOG_FILE_NAME            "hotspot.log"
 #define LOG_MAX_BYTES            (2L * 1024L * 1024L)
 #define LOG_OK_INTERVAL_MS       (30UL * 1000UL) /* Loga [OK] no arquivo a cada 30s */
@@ -21,7 +21,7 @@
 #define HOTSPOT_RECOVER_C     100.0   /* Volta a subir abaixo de 100 C      */
 #define CLOCK_STEP_DOWN_MHZ   50      /* Reducao por ciclo quando quente    */
 #define CLOCK_STEP_UP_MHZ     25      /* Recuperacao por ciclo quando frio  */
-#define POLL_INTERVAL_MS      1000    /* Intervalo de leitura (1 segundo)   */
+#define POLL_INTERVAL_MS      500     /* Intervalo de leitura (500 ms)      */
 
 /* ---------------- Definicoes basicas do AMD ADL ---------------- */
 #define ADL_OK                        0
