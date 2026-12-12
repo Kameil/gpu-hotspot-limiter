@@ -1,6 +1,6 @@
 # GPU Hotspot Limiter (AMD / Windows)
 
-Utilitário em C puro para Windows que monitora a temperatura de **hotspot** de GPUs AMD (Overdrive 8) via `atiadlxx.dll` (AMD Display Library - ADL) e reduz gradualmente o clock máximo (`OD8_GFXCLK_FMAX`) quando o hotspot atinge **105 °C**.
+Utilitário em C puro para Windows que monitora a temperatura de **hotspot** de GPUs AMD (Overdrive 8) via `atiadlxx.dll` (AMD Display Library - ADL) e reduz gradualmente o clock máximo (`OD8_GFXCLK_FMAX`) quando o hotspot atinge **105 °C**, com **auto-update via GitHub Releases**.
 
 ## Como funciona
 
@@ -13,13 +13,36 @@ Utilitário em C puro para Windows que monitora a temperatura de **hotspot** de 
   - **Hotspot < 100 °C**: recupera `+25 MHz` por ciclo até o valor original.
 - Ao encerrar com `Ctrl+C`, restaura o limite de clock original.
 
+## Auto-update
+
+Ao iniciar e a cada **6 horas**, o executável consulta automaticamente:
+
+```
+https://api.github.com/repos/desenrolado-s/gpu-hotspot-limiter/releases/latest
+```
+
+Se houver uma tag mais nova (`vX.Y.Z`) com `gpu_hotspot_limiter.exe` anexado:
+1. Baixa o novo executável para `gpu_hotspot_limiter.exe.new` e valida o cabeçalho `MZ`.
+2. Renomeia o executável atual para `.old`, move o `.new` para o lugar e reinicia automaticamente.
+3. Na inicialização seguinte, remove o `.old`.
+
 ## Compilação (Windows 64-bit)
 
-Com **MSYS2 MinGW64 / UCRT64** (GCC):
+Com **MSYS2 UCRT64 / MinGW64** (GCC):
 
 ```bash
-gcc -O2 -Wall gpu_hotspot_limiter.c -o gpu_hotspot_limiter.exe
+gcc -O2 -Wall gpu_hotspot_limiter.c -o gpu_hotspot_limiter.exe -lwinhttp
 ```
+
+## Publicar nova versão
+
+1. Atualize `#define APP_VERSION "vX.Y.Z"` em `gpu_hotspot_limiter.c`.
+2. Faça commit e crie a tag correspondente:
+   ```bash
+   git tag vX.Y.Z
+   git push origin main --tags
+   ```
+O GitHub Actions (`.github/workflows/release.yml`) compila o `gpu_hotspot_limiter.exe` e publica o Release automaticamente.
 
 ## Execução
 

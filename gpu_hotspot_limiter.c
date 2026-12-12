@@ -1,8 +1,16 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
+#include <winhttp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* ---------------- Versao e auto-update ---------------- */
+#define APP_VERSION              "v1.0.0"
+#define GITHUB_API_HOST          L"api.github.com"
+#define GITHUB_LATEST_PATH       L"/repos/desenrolado-s/gpu-hotspot-limiter/releases/latest"
+#define RELEASE_ASSET_NAME       "gpu_hotspot_limiter.exe"
+#define UPDATE_CHECK_INTERVAL_MS (6UL * 60UL * 60UL * 1000UL) /* A cada 6 horas */
 
 /* ---------------- Configuracoes do controlador ---------------- */
 #define HOTSPOT_LIMIT_C       105.0   /* Comeca a limitar a partir de 105 C */
@@ -99,6 +107,359 @@ static PFN_ADL2_Overdrive8_Current_SettingX2_Get pADL2_Overdrive8_Current_Settin
 static PFN_ADL2_Overdrive8_Setting_Set           pADL2_Overdrive8_Setting_Set = NULL;
 
 static volatile LONG g_running = 1;
+
+/* ===================================================================== */
+/*                          Auto-update (GitHub)                         */
+/* ===================================================================== */
+
+static void CleanupOldExecutable(void) {
+    char exePath[MAX_PATH] = {0};
+    char oldPath[MAX_PATH + 8] = {0};
+    if (GetModuleFileNameA(NULL, exePath, MAX_PATH) > 0) {
+        snprintf(oldPath, sizeof(oldPath), "%s.old", exePath);
+        DeleteFileA(oldPath);
+    }
+}
+
+static int ParseSemver(const char* tag, int* major, int* minor, int* patch) {
+    if (!tag) return 0;
+    if (*tag == 'v' || *tag == 'V') tag++;
+    *major = *minor = *patch = 0;
+    int parsed = sscanf(tag, "%d.%d.%d", major, minor, patch);
+    return (parsed >= 2);
+}
+
+static int IsNewerVersion(const char* remoteTag, const char* localTag) {
+    int rMaj, rMin, rPat;
+    int lMaj, lMin, lPat;
+    if (!ParseSemver(remoteTag, &rMaj, &rMin, &rPat)) return 0;
+    if (!ParseSemver(localTag,  &lMaj, &lMin, &lPat)) return 0;
+
+    if (rMaj != lMaj) return (rMaj > lMaj);
+    if (rMin != lMin) return (rMin > lMin);
+    return (rPat > lPat);
+}
+
+static int ExtractJsonString(const char* json, const char* key, char* out, size_t outSize) {
+    char pattern[128];
+    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+
+    const char* p = strstr(json, pattern);
+    if (!p) return 0;
+    p += strlen(pattern);
+
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return 0;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '"') return 0;
+    p++;
+
+    size_t i = 0;
+    while (*p && *p != '"' && i + 1 < outSize) {
+        if (*p == '\\' && *(p + 1)) {
+            p++;
+        }
+        out[i++] = *p++;
+    }
+    out[i] = '\0';
+    return (i > 0);
+}
+
+static int ExtractAssetDownloadUrl(const char* json, const char* assetName, char* out, size_t outSize) {
+    const char* cursor = json;
+    const char* key = "\"browser_download_url\"";
+    size_t nameLen = strlen(assetName);
+
+    while ((cursor = strstr(cursor, key)) != NULL) {
+        char candidate[1024] = {0};
+        if (ExtractJsonString(cursor, "browser_download_url", candidate, sizeof(candidate))) {
+            size_t len = strlen(candidate);
+            if (len >= nameLen && strcmp(candidate + len - nameLen, assetName) == 0) {
+                snprintf(out, outSize, "%s", candidate);
+                return 1;
+            }
+        }
+        cursor += strlen(key);
+    }
+    return 0;
+}
+
+static char* HttpGetToMemory(const wchar_t* host, const wchar_t* path, DWORD* outLen) {
+    *outLen = 0;
+    HINTERNET hSession = WinHttpOpen(L"gpu-hotspot-limiter/" L"1.0",
+                                     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                     WINHTTP_NO_PROXY_NAME,
+                                     WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) return NULL;
+
+    WinHttpSetTimeouts(hSession, 5000, 5000, 10000, 15000);
+
+    HINTERNET hConnect = WinHttpConnect(hSession, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!hConnect) {
+        WinHttpCloseHandle(hSession);
+        return NULL;
+    }
+
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path, NULL,
+                                            WINHTTP_NO_REFERER,
+                                            WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                            WINHTTP_FLAG_SECURE);
+    if (!hRequest) {
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return NULL;
+    }
+
+    const wchar_t* headers = L"Accept: application/vnd.github+json\r\n";
+    BOOL ok = WinHttpSendRequest(hRequest, headers, (DWORD)-1L,
+                                 WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+              WinHttpReceiveResponse(hRequest, NULL);
+
+    if (!ok) {
+        WinHttpCloseHandle(hRequest);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return NULL;
+    }
+
+    DWORD statusCode = 0;
+    DWORD statusSize = sizeof(statusCode);
+    WinHttpQueryHeaders(hRequest,
+                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX,
+                        &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
+
+    if (statusCode != 200) {
+        WinHttpCloseHandle(hRequest);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return NULL;
+    }
+
+    char* buffer = NULL;
+    DWORD total = 0;
+    for (;;) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(hRequest, &avail) || avail == 0) break;
+
+        char* grown = (char*)realloc(buffer, (size_t)total + avail + 1);
+        if (!grown) {
+            free(buffer);
+            buffer = NULL;
+            total = 0;
+            break;
+        }
+        buffer = grown;
+
+        DWORD readBytes = 0;
+        if (!WinHttpReadData(hRequest, buffer + total, avail, &readBytes)) {
+            free(buffer);
+            buffer = NULL;
+            total = 0;
+            break;
+        }
+        total += readBytes;
+        buffer[total] = '\0';
+
+        if (total > 2 * 1024 * 1024) { /* Limite de seguranca de 2 MB para JSON */
+            free(buffer);
+            buffer = NULL;
+            total = 0;
+            break;
+        }
+    }
+
+    WinHttpCloseHandle(hRequest);
+    WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+
+    *outLen = total;
+    return buffer;
+}
+
+static int DownloadUrlToFile(const char* urlUtf8, const char* destPath) {
+    wchar_t urlW[1024];
+    if (MultiByteToWideChar(CP_UTF8, 0, urlUtf8, -1, urlW, 1024) == 0) return 0;
+
+    URL_COMPONENTS uc;
+    memset(&uc, 0, sizeof(uc));
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256] = {0};
+    wchar_t path[1024] = {0};
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = 1024;
+
+    if (!WinHttpCrackUrl(urlW, 0, 0, &uc)) return 0;
+
+    HINTERNET hSession = WinHttpOpen(L"gpu-hotspot-limiter/1.0",
+                                     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                     WINHTTP_NO_PROXY_NAME,
+                                     WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) return 0;
+
+    WinHttpSetTimeouts(hSession, 5000, 10000, 15000, 30000);
+
+    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+
+    HINTERNET hConnect = WinHttpConnect(hSession, host, uc.nPort, 0);
+    if (!hConnect) {
+        WinHttpCloseHandle(hSession);
+        return 0;
+    }
+
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path, NULL,
+                                            WINHTTP_NO_REFERER,
+                                            WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!hRequest) {
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return 0;
+    }
+
+    BOOL ok = WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                 WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+              WinHttpReceiveResponse(hRequest, NULL);
+
+    DWORD statusCode = 0;
+    DWORD statusSize = sizeof(statusCode);
+    if (ok) {
+        WinHttpQueryHeaders(hRequest,
+                            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX,
+                            &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
+    }
+
+    if (!ok || statusCode != 200) {
+        WinHttpCloseHandle(hRequest);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return 0;
+    }
+
+    HANDLE hFile = CreateFileA(destPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        WinHttpCloseHandle(hRequest);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return 0;
+    }
+
+    BYTE buf[8192];
+    DWORD totalBytes = 0;
+    BYTE magic[2] = {0, 0};
+    int success = 1;
+
+    for (;;) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(hRequest, &avail) || avail == 0) break;
+        if (avail > sizeof(buf)) avail = sizeof(buf);
+
+        DWORD readBytes = 0;
+        if (!WinHttpReadData(hRequest, buf, avail, &readBytes) || readBytes == 0) break;
+
+        if (totalBytes == 0 && readBytes >= 2) {
+            magic[0] = buf[0];
+            magic[1] = buf[1];
+        }
+
+        DWORD written = 0;
+        if (!WriteFile(hFile, buf, readBytes, &written, NULL) || written != readBytes) {
+            success = 0;
+            break;
+        }
+        totalBytes += written;
+    }
+
+    CloseHandle(hFile);
+    WinHttpCloseHandle(hRequest);
+    WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+
+    /* Garante que o arquivo baixado e realmente um executavel PE ("MZ") */
+    if (!success || totalBytes < 4096 || magic[0] != 'M' || magic[1] != 'Z') {
+        DeleteFileA(destPath);
+        return 0;
+    }
+
+    return 1;
+}
+
+/* Retorna 1 se atualizou e lancou a nova versao (o processo atual deve encerrar). */
+static int CheckForUpdateAndApply(void) {
+    DWORD jsonLen = 0;
+    char* json = HttpGetToMemory(GITHUB_API_HOST, GITHUB_LATEST_PATH, &jsonLen);
+    if (!json || jsonLen == 0) {
+        free(json);
+        return 0;
+    }
+
+    char remoteTag[64] = {0};
+    char downloadUrl[1024] = {0};
+    int hasTag = ExtractJsonString(json, "tag_name", remoteTag, sizeof(remoteTag));
+    int hasUrl = ExtractAssetDownloadUrl(json, RELEASE_ASSET_NAME, downloadUrl, sizeof(downloadUrl));
+    free(json);
+
+    if (!hasTag || !hasUrl) return 0;
+
+    if (!IsNewerVersion(remoteTag, APP_VERSION)) {
+        return 0;
+    }
+
+    printf("[UPDATE] Nova versao disponivel: %s (atual: %s). Baixando...\n", remoteTag, APP_VERSION);
+
+    char exePath[MAX_PATH] = {0};
+    char newPath[MAX_PATH + 8] = {0};
+    char oldPath[MAX_PATH + 8] = {0};
+    if (GetModuleFileNameA(NULL, exePath, MAX_PATH) == 0) return 0;
+
+    snprintf(newPath, sizeof(newPath), "%s.new", exePath);
+    snprintf(oldPath, sizeof(oldPath), "%s.old", exePath);
+
+    if (!DownloadUrlToFile(downloadUrl, newPath)) {
+        printf("[UPDATE] Falha ao baixar %s. Continuando na versao atual.\n", remoteTag);
+        return 0;
+    }
+
+    DeleteFileA(oldPath);
+    if (!MoveFileA(exePath, oldPath)) {
+        printf("[UPDATE] Falha ao mover executavel atual.\n");
+        DeleteFileA(newPath);
+        return 0;
+    }
+
+    if (!MoveFileA(newPath, exePath)) {
+        /* Reverte se nao conseguir substituir */
+        MoveFileA(oldPath, exePath);
+        DeleteFileA(newPath);
+        printf("[UPDATE] Falha ao instalar nova versao.\n");
+        return 0;
+    }
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+
+    if (CreateProcessA(exePath, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        printf("[UPDATE] Atualizado para %s! Reiniciando...\n", remoteTag);
+        return 1;
+    }
+
+    printf("[UPDATE] Nova versao instalada, mas falhou ao reiniciar automaticamente.\n");
+    return 0;
+}
+
+/* ===================================================================== */
+/*                        AMD ADL / Overdrive 8                          */
+/* ===================================================================== */
 
 static void* __stdcall ADL_Main_Memory_Alloc(int iSize) {
     return malloc((size_t)iSize);
@@ -209,6 +570,13 @@ static int SetGfxMaxClock(ADL_CONTEXT_HANDLE ctx, int adapterIndex, int numFeatu
 int main(void) {
     SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
 
+    CleanupOldExecutable();
+    printf("GPU Hotspot Limiter %s\n", APP_VERSION);
+
+    if (CheckForUpdateAndApply()) {
+        return 0;
+    }
+
     HMODULE hDll = LoadLibraryA("atiadlxx.dll");
     if (!hDll) {
         printf("Erro: nao foi possivel carregar atiadlxx.dll (compile em 64-bit e verifique o driver AMD).\n");
@@ -276,6 +644,7 @@ int main(void) {
 
     int currentCapMhz = originalCapMhz;
     int isThrottlingByScript = 0;
+    ULONGLONG lastUpdateCheck = GetTickCount64();
 
     printf("GPU detectada: %s (adapter %d)\n", gpuName, adapterIdx);
     printf("Faixa OD8_GFXCLK_FMAX: %d - %d MHz (original atual: %d MHz, padrao: %d MHz)\n",
@@ -284,6 +653,13 @@ int main(void) {
            HOTSPOT_LIMIT_C, HOTSPOT_RECOVER_C);
 
     while (InterlockedCompareExchange(&g_running, 1, 1) == 1) {
+        if (GetTickCount64() - lastUpdateCheck >= UPDATE_CHECK_INTERVAL_MS) {
+            lastUpdateCheck = GetTickCount64();
+            if (CheckForUpdateAndApply()) {
+                break;
+            }
+        }
+
         ADLPMLogDataOutput pmLog;
         memset(&pmLog, 0, sizeof(pmLog));
         pmLog.size = sizeof(pmLog);
@@ -344,4 +720,3 @@ int main(void) {
     printf("Encerrado com seguranca.\n");
     return 0;
 }
-```
