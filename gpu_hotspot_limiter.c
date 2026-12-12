@@ -7,7 +7,7 @@
 #include <string.h>
 
 /* ---------------- Versao e auto-update ---------------- */
-#define APP_VERSION              "v1.0.3"
+#define APP_VERSION              "v1.0.4"
 #define LOG_FILE_NAME            "hotspot.log"
 #define LOG_MAX_BYTES            (2L * 1024L * 1024L)
 #define LOG_OK_INTERVAL_MS       (30UL * 1000UL) /* Loga [OK] no arquivo a cada 30s */
@@ -666,6 +666,7 @@ static int SetGfxMaxClock(ADL_CONTEXT_HANDLE ctx, int adapterIndex, int numFeatu
     }
 
     setReq->count = numFeatures;
+    curOut->count = numFeatures;
     setReq->od8SettingTable[OD8_GFXCLK_FMAX].value     = targetMhz;
     setReq->od8SettingTable[OD8_GFXCLK_FMAX].requested = 1;
     setReq->od8SettingTable[OD8_GFXCLK_FMAX].reset     = resetToDefault ? 1 : 0;
@@ -798,9 +799,10 @@ int main(void) {
                         WriteLogLine("[AJUSTE] Hotspot: %.1f C | Edge: %.1f C | Clock real: %d MHz | Novo teto: %d MHz",
                                      hotspotC, edgeC, curGfxClk, currentCapMhz);
                     } else {
-                        printf("[ERRO ADL %d] Falha ao ajustar teto para %d MHz (execute como Administrador).\n",
-                               rc, desiredCapMhz);
-                        WriteLogLine("[ERRO ADL %d] Falha ao ajustar teto para %d MHz", rc, desiredCapMhz);
+                        printf("[ERRO ADL %d] Hotspot: %.1f C | Edge: %.1f C | Clock real: %d MHz | Falha ao ajustar teto para %d MHz\n",
+                               rc, hotspotC, edgeC, curGfxClk, desiredCapMhz);
+                        WriteLogLine("[ERRO ADL %d] Hotspot: %.1f C | Edge: %.1f C | Clock real: %d MHz | Falha ao ajustar teto para %d MHz",
+                                     rc, hotspotC, edgeC, curGfxClk, desiredCapMhz);
                     }
                 } else {
                     printf("[OK] Hotspot: %.1f C | Edge: %.1f C | Clock real: %d MHz | Teto: %d MHz%s\n",
