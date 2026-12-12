@@ -7,7 +7,7 @@
 #include <string.h>
 
 /* ---------------- Versao e auto-update ---------------- */
-#define APP_VERSION              "v1.0.5"
+#define APP_VERSION              "v1.0.6"
 #define LOG_FILE_NAME            "hotspot.log"
 #define LOG_MAX_BYTES            (2L * 1024L * 1024L)
 #define LOG_OK_INTERVAL_MS       (30UL * 1000UL) /* Loga [OK] no arquivo a cada 30s */
@@ -17,11 +17,13 @@
 #define UPDATE_CHECK_INTERVAL_MS (6UL * 60UL * 60UL * 1000UL) /* A cada 6 horas */
 
 /* ---------------- Configuracoes do controlador ---------------- */
-#define HOTSPOT_LIMIT_C       105.0   /* Comeca a limitar a partir de 105 C */
-#define HOTSPOT_RECOVER_C     100.0   /* Volta a subir abaixo de 100 C      */
-#define CLOCK_STEP_DOWN_MHZ   50      /* Reducao por ciclo quando quente    */
-#define CLOCK_STEP_UP_MHZ     25      /* Recuperacao por ciclo quando frio  */
-#define POLL_INTERVAL_MS      500     /* Intervalo de leitura (500 ms)      */
+#define HOTSPOT_LIMIT_C          105.0   /* Comeca a limitar a partir de 105 C */
+#define HOTSPOT_CRITICAL_C       110.0   /* Corte agressivo a partir de 110 C  */
+#define HOTSPOT_RECOVER_C        100.0   /* Volta a subir abaixo de 100 C      */
+#define CLOCK_STEP_DOWN_MHZ      50      /* Reducao por ciclo (>= 105 C)       */
+#define CLOCK_STEP_CRITICAL_MHZ  150     /* Reducao por ciclo (>= 110 C)       */
+#define CLOCK_STEP_UP_MHZ        25      /* Recuperacao por ciclo (< 100 C)    */
+#define POLL_INTERVAL_MS         500     /* Intervalo de leitura (500 ms)      */
 
 /* ---------------- Definicoes basicas do AMD ADL ---------------- */
 #define ADL_OK                        0
@@ -780,8 +782,13 @@ int main(void) {
                     : 0;
 
                 int desiredCapMhz = currentCapMhz;
+                int isCritical = 0;
 
-                if (hotspotC >= HOTSPOT_LIMIT_C) {
+                if (hotspotC >= HOTSPOT_CRITICAL_C) {
+                    isCritical = 1;
+                    desiredCapMhz = currentCapMhz - CLOCK_STEP_CRITICAL_MHZ;
+                    if (desiredCapMhz < minClockMhz) desiredCapMhz = minClockMhz;
+                } else if (hotspotC >= HOTSPOT_LIMIT_C) {
                     desiredCapMhz = currentCapMhz - CLOCK_STEP_DOWN_MHZ;
                     if (desiredCapMhz < minClockMhz) desiredCapMhz = minClockMhz;
                 } else if (hotspotC < HOTSPOT_RECOVER_C && currentCapMhz < originalCapMhz) {
@@ -794,10 +801,11 @@ int main(void) {
                     if (rc == ADL_OK) {
                         currentCapMhz = desiredCapMhz;
                         isThrottlingByScript = (currentCapMhz < originalCapMhz);
-                        printf("[AJUSTE] Hotspot: %.1f C | Edge: %.1f C | Clock real: %d MHz | Novo teto: %d MHz\n",
-                               hotspotC, edgeC, curGfxClk, currentCapMhz);
-                        WriteLogLine("[AJUSTE] Hotspot: %.1f C | Edge: %.1f C | Clock real: %d MHz | Novo teto: %d MHz",
-                                     hotspotC, edgeC, curGfxClk, currentCapMhz);
+                        const char* tag = isCritical ? "CRITICO" : "AJUSTE";
+                        printf("[%s] Hotspot: %.1f C | Edge: %.1f C | Clock real: %d MHz | Novo teto: %d MHz\n",
+                               tag, hotspotC, edgeC, curGfxClk, currentCapMhz);
+                        WriteLogLine("[%s] Hotspot: %.1f C | Edge: %.1f C | Clock real: %d MHz | Novo teto: %d MHz",
+                                     tag, hotspotC, edgeC, curGfxClk, currentCapMhz);
                     } else {
                         printf("[ERRO ADL %d] Hotspot: %.1f C | Edge: %.1f C | Clock real: %d MHz | Falha ao ajustar teto para %d MHz\n",
                                rc, hotspotC, edgeC, curGfxClk, desiredCapMhz);
