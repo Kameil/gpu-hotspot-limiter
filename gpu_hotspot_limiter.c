@@ -6,7 +6,7 @@
 #include <string.h>
 
 /* ---------------- Versao e auto-update ---------------- */
-#define APP_VERSION              "v1.0.0"
+#define APP_VERSION              "v1.0.1"
 #define GITHUB_API_HOST          L"api.github.com"
 #define GITHUB_LATEST_PATH       L"/repos/desenrolado-s/gpu-hotspot-limiter/releases/latest"
 #define RELEASE_ASSET_NAME       "gpu_hotspot_limiter.exe"
@@ -75,6 +75,12 @@ typedef struct ADLOD8SingleSetSetting {
 } ADLOD8SingleSetSetting;
 
 /* Buffers flexiveis para acomodar o count exato retornado pelo driver */
+typedef struct ADLOD8InitSettingDyn {
+    int count;
+    int overdrive8Capabilities;
+    ADLOD8SingleInitSetting od8SettingTable[64];
+} ADLOD8InitSettingDyn;
+
 typedef struct ADLOD8SetSettingDyn {
     int count;
     ADLOD8SingleSetSetting od8SettingTable[1];
@@ -92,7 +98,9 @@ typedef int (*PFN_ADL2_Adapter_NumberOfAdapters_Get)(ADL_CONTEXT_HANDLE, int*);
 typedef int (*PFN_ADL2_Adapter_AdapterInfo_Get)(ADL_CONTEXT_HANDLE, AdapterInfo*, int);
 typedef int (*PFN_ADL2_Overdrive_Caps)(ADL_CONTEXT_HANDLE, int, int*, int*, int*);
 typedef int (*PFN_ADL2_New_QueryPMLogData_Get)(ADL_CONTEXT_HANDLE, int, ADLPMLogDataOutput*);
+typedef int (*PFN_ADL2_Overdrive8_Init_Setting_Get)(ADL_CONTEXT_HANDLE, int, ADLOD8InitSettingDyn*);
 typedef int (*PFN_ADL2_Overdrive8_Init_SettingX2_Get)(ADL_CONTEXT_HANDLE, int, int*, int*, ADLOD8SingleInitSetting**);
+typedef int (*PFN_ADL2_Overdrive8_Current_Setting_Get)(ADL_CONTEXT_HANDLE, int, void*);
 typedef int (*PFN_ADL2_Overdrive8_Current_SettingX2_Get)(ADL_CONTEXT_HANDLE, int, int*, int**);
 typedef int (*PFN_ADL2_Overdrive8_Setting_Set)(ADL_CONTEXT_HANDLE, int, void*, void*);
 
@@ -102,7 +110,9 @@ static PFN_ADL2_Adapter_NumberOfAdapters_Get     pADL2_Adapter_NumberOfAdapters_
 static PFN_ADL2_Adapter_AdapterInfo_Get          pADL2_Adapter_AdapterInfo_Get = NULL;
 static PFN_ADL2_Overdrive_Caps                   pADL2_Overdrive_Caps = NULL;
 static PFN_ADL2_New_QueryPMLogData_Get           pADL2_New_QueryPMLogData_Get = NULL;
+static PFN_ADL2_Overdrive8_Init_Setting_Get      pADL2_Overdrive8_Init_Setting_Get = NULL;
 static PFN_ADL2_Overdrive8_Init_SettingX2_Get    pADL2_Overdrive8_Init_SettingX2_Get = NULL;
+static PFN_ADL2_Overdrive8_Current_Setting_Get   pADL2_Overdrive8_Current_Setting_Get = NULL;
 static PFN_ADL2_Overdrive8_Current_SettingX2_Get pADL2_Overdrive8_Current_SettingX2_Get = NULL;
 static PFN_ADL2_Overdrive8_Setting_Set           pADL2_Overdrive8_Setting_Set = NULL;
 
@@ -489,8 +499,12 @@ static int LoadAdlFunctions(HMODULE hDll) {
         GetProcAddress(hDll, "ADL2_Overdrive_Caps");
     pADL2_New_QueryPMLogData_Get = (PFN_ADL2_New_QueryPMLogData_Get)
         GetProcAddress(hDll, "ADL2_New_QueryPMLogData_Get");
+    pADL2_Overdrive8_Init_Setting_Get = (PFN_ADL2_Overdrive8_Init_Setting_Get)
+        GetProcAddress(hDll, "ADL2_Overdrive8_Init_Setting_Get");
     pADL2_Overdrive8_Init_SettingX2_Get = (PFN_ADL2_Overdrive8_Init_SettingX2_Get)
         GetProcAddress(hDll, "ADL2_Overdrive8_Init_SettingX2_Get");
+    pADL2_Overdrive8_Current_Setting_Get = (PFN_ADL2_Overdrive8_Current_Setting_Get)
+        GetProcAddress(hDll, "ADL2_Overdrive8_Current_Setting_Get");
     pADL2_Overdrive8_Current_SettingX2_Get = (PFN_ADL2_Overdrive8_Current_SettingX2_Get)
         GetProcAddress(hDll, "ADL2_Overdrive8_Current_SettingX2_Get");
     pADL2_Overdrive8_Setting_Set = (PFN_ADL2_Overdrive8_Setting_Set)
@@ -502,14 +516,70 @@ static int LoadAdlFunctions(HMODULE hDll) {
             pADL2_Adapter_AdapterInfo_Get &&
             pADL2_Overdrive_Caps &&
             pADL2_New_QueryPMLogData_Get &&
-            pADL2_Overdrive8_Init_SettingX2_Get &&
-            pADL2_Overdrive8_Current_SettingX2_Get &&
+            (pADL2_Overdrive8_Init_SettingX2_Get || pADL2_Overdrive8_Init_Setting_Get) &&
+            (pADL2_Overdrive8_Current_SettingX2_Get || pADL2_Overdrive8_Current_Setting_Get) &&
             pADL2_Overdrive8_Setting_Set);
 }
 
-static int FindOd8Adapter(ADL_CONTEXT_HANDLE ctx, char* outName, size_t outNameSize) {
+static int QueryOd8Limits(ADL_CONTEXT_HANDLE ctx, int adapterIdx,
+                          int* outNumFeatures, int* outMin, int* outMax, int* outDefault) {
+    *outNumFeatures = 0;
+    *outMin = -1;
+    *outMax = -1;
+    *outDefault = -1;
+
+    if (pADL2_Overdrive8_Init_SettingX2_Get) {
+        int od8Caps = 0, numInitFeatures = 0;
+        ADLOD8SingleInitSetting* initList = NULL;
+        int rc = pADL2_Overdrive8_Init_SettingX2_Get(ctx, adapterIdx, &od8Caps, &numInitFeatures, &initList);
+        if (rc == ADL_OK && initList && numInitFeatures > 0) {
+            *outNumFeatures = numInitFeatures;
+            for (int i = 0; i < numInitFeatures; i++) {
+                if (initList[i].featureID == OD8_GFXCLK_FMAX) {
+                    *outMin     = initList[i].minValue;
+                    *outMax     = initList[i].maxValue;
+                    *outDefault = initList[i].defaultValue;
+                    break;
+                }
+            }
+            free(initList);
+            return (*outMin > 0 && *outDefault > 0) ? ADL_OK : -2;
+        }
+        printf("[DIAG] adapter %d: Init_SettingX2_Get retornou rc=%d (list=%p, n=%d)\n",
+               adapterIdx, rc, (void*)initList, numInitFeatures);
+        if (initList) free(initList);
+    }
+
+    if (pADL2_Overdrive8_Init_Setting_Get) {
+        ADLOD8InitSettingDyn initDyn;
+        memset(&initDyn, 0, sizeof(initDyn));
+        initDyn.count = 64;
+        int rc = pADL2_Overdrive8_Init_Setting_Get(ctx, adapterIdx, &initDyn);
+        if (rc == ADL_OK && initDyn.count > 0) {
+            *outNumFeatures = initDyn.count;
+            int limit = (initDyn.count < 64) ? initDyn.count : 64;
+            for (int i = 0; i < limit; i++) {
+                if (initDyn.od8SettingTable[i].featureID == OD8_GFXCLK_FMAX) {
+                    *outMin     = initDyn.od8SettingTable[i].minValue;
+                    *outMax     = initDyn.od8SettingTable[i].maxValue;
+                    *outDefault = initDyn.od8SettingTable[i].defaultValue;
+                    break;
+                }
+            }
+            return (*outMin > 0 && *outDefault > 0) ? ADL_OK : -2;
+        }
+        printf("[DIAG] adapter %d: Init_Setting_Get retornou rc=%d (count=%d)\n",
+               adapterIdx, rc, initDyn.count);
+    }
+
+    return -1;
+}
+
+static int FindOd8AdapterAndLimits(ADL_CONTEXT_HANDLE ctx, char* outName, size_t outNameSize,
+                                   int* outNumFeatures, int* outMin, int* outMax, int* outDefault) {
     int numAdapters = 0;
     if (pADL2_Adapter_NumberOfAdapters_Get(ctx, &numAdapters) != ADL_OK || numAdapters <= 0) {
+        printf("[DIAG] ADL2_Adapter_NumberOfAdapters_Get falhou ou retornou 0.\n");
         return -1;
     }
 
@@ -518,6 +588,7 @@ static int FindOd8Adapter(ADL_CONTEXT_HANDLE ctx, char* outName, size_t outNameS
     if (!adapters) return -1;
 
     if (pADL2_Adapter_AdapterInfo_Get(ctx, adapters, (int)bufSize) != ADL_OK) {
+        printf("[DIAG] ADL2_Adapter_AdapterInfo_Get falhou.\n");
         free(adapters);
         return -1;
     }
@@ -528,8 +599,14 @@ static int FindOd8Adapter(ADL_CONTEXT_HANDLE ctx, char* outName, size_t outNameS
         if (!isAmd || !adapters[i].iPresent) continue;
 
         int supported = 0, enabled = 0, odVersion = 0;
-        if (pADL2_Overdrive_Caps(ctx, adapters[i].iAdapterIndex, &supported, &enabled, &odVersion) == ADL_OK) {
-            if (supported && odVersion == 8) {
+        int capsRc = pADL2_Overdrive_Caps(ctx, adapters[i].iAdapterIndex, &supported, &enabled, &odVersion);
+        printf("[DIAG] adapter %d: '%s' bus=%d capsRc=%d sup=%d en=%d odVer=%d\n",
+               adapters[i].iAdapterIndex, adapters[i].strAdapterName, adapters[i].iBusNumber,
+               capsRc, supported, enabled, odVersion);
+
+        if (capsRc == ADL_OK && supported && odVersion == 8) {
+            int qRc = QueryOd8Limits(ctx, adapters[i].iAdapterIndex, outNumFeatures, outMin, outMax, outDefault);
+            if (qRc == ADL_OK) {
                 chosen = adapters[i].iAdapterIndex;
                 snprintf(outName, outNameSize, "%s", adapters[i].strAdapterName);
                 break;
@@ -597,36 +674,11 @@ int main(void) {
     }
 
     char gpuName[ADL_MAX_PATH] = {0};
-    int adapterIdx = FindOd8Adapter(ctx, gpuName, sizeof(gpuName));
+    int numInitFeatures = 0, minClockMhz = -1, maxClockMhz = -1, defaultClockMhz = -1;
+    int adapterIdx = FindOd8AdapterAndLimits(ctx, gpuName, sizeof(gpuName),
+                                             &numInitFeatures, &minClockMhz, &maxClockMhz, &defaultClockMhz);
     if (adapterIdx < 0) {
-        printf("Erro: nenhuma GPU AMD com suporte a Overdrive 8 encontrada.\n");
-        pADL2_Main_Control_Destroy(ctx);
-        FreeLibrary(hDll);
-        return 1;
-    }
-
-    int od8Caps = 0, numInitFeatures = 0;
-    ADLOD8SingleInitSetting* initList = NULL;
-    if (pADL2_Overdrive8_Init_SettingX2_Get(ctx, adapterIdx, &od8Caps, &numInitFeatures, &initList) != ADL_OK || !initList) {
-        printf("Erro: falha ao obter limites iniciais do Overdrive 8.\n");
-        pADL2_Main_Control_Destroy(ctx);
-        FreeLibrary(hDll);
-        return 1;
-    }
-
-    int minClockMhz = -1, maxClockMhz = -1, defaultClockMhz = -1;
-    for (int i = 0; i < numInitFeatures; i++) {
-        if (initList[i].featureID == OD8_GFXCLK_FMAX) {
-            minClockMhz     = initList[i].minValue;
-            maxClockMhz     = initList[i].maxValue;
-            defaultClockMhz = initList[i].defaultValue;
-            break;
-        }
-    }
-    free(initList);
-
-    if (minClockMhz <= 0 || defaultClockMhz <= 0) {
-        printf("Erro: OD8_GFXCLK_FMAX nao disponivel para esta GPU.\n");
+        printf("Erro: nenhuma GPU AMD Overdrive 8 retornou limites validos para OD8_GFXCLK_FMAX.\n");
         pADL2_Main_Control_Destroy(ctx);
         FreeLibrary(hDll);
         return 1;
@@ -635,11 +687,23 @@ int main(void) {
     int numCurFeatures = 0;
     int* curList = NULL;
     int originalCapMhz = defaultClockMhz;
-    if (pADL2_Overdrive8_Current_SettingX2_Get(ctx, adapterIdx, &numCurFeatures, &curList) == ADL_OK && curList) {
+    if (pADL2_Overdrive8_Current_SettingX2_Get &&
+        pADL2_Overdrive8_Current_SettingX2_Get(ctx, adapterIdx, &numCurFeatures, &curList) == ADL_OK && curList) {
         if (numCurFeatures > OD8_GFXCLK_FMAX && curList[OD8_GFXCLK_FMAX] > 0) {
             originalCapMhz = curList[OD8_GFXCLK_FMAX];
         }
         free(curList);
+    } else if (pADL2_Overdrive8_Current_Setting_Get) {
+        ADLOD8CurrentSettingDyn* curDyn = (ADLOD8CurrentSettingDyn*)calloc(
+            1, sizeof(int) + 64 * sizeof(int));
+        if (curDyn) {
+            curDyn->count = 64;
+            if (pADL2_Overdrive8_Current_Setting_Get(ctx, adapterIdx, curDyn) == ADL_OK &&
+                curDyn->count > OD8_GFXCLK_FMAX && curDyn->Od8SettingTable[OD8_GFXCLK_FMAX] > 0) {
+                originalCapMhz = curDyn->Od8SettingTable[OD8_GFXCLK_FMAX];
+            }
+            free(curDyn);
+        }
     }
 
     int currentCapMhz = originalCapMhz;
