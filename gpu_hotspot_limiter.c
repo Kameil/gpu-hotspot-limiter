@@ -7,7 +7,7 @@
 #include <string.h>
 
 /* ---------------- Versao e auto-update ---------------- */
-#define APP_VERSION              "v1.0.6"
+#define APP_VERSION              "v1.0.7"
 #define LOG_FILE_NAME            "hotspot.log"
 #define LOG_MAX_BYTES            (2L * 1024L * 1024L)
 #define LOG_OK_INTERVAL_MS       (30UL * 1000UL) /* Loga [OK] no arquivo a cada 30s */
@@ -724,11 +724,11 @@ int main(void) {
 
     int numCurFeatures = 0;
     int* curList = NULL;
-    int originalCapMhz = defaultClockMhz;
+    int currentCapMhz = defaultClockMhz;
     if (pADL2_Overdrive8_Current_SettingX2_Get &&
         pADL2_Overdrive8_Current_SettingX2_Get(ctx, adapterIdx, &numCurFeatures, &curList) == ADL_OK && curList) {
         if (numCurFeatures > OD8_GFXCLK_FMAX && curList[OD8_GFXCLK_FMAX] > 0) {
-            originalCapMhz = curList[OD8_GFXCLK_FMAX];
+            currentCapMhz = curList[OD8_GFXCLK_FMAX];
         }
         free(curList);
     } else if (pADL2_Overdrive8_Current_Setting_Get) {
@@ -738,14 +738,16 @@ int main(void) {
             curDyn->count = 64;
             if (pADL2_Overdrive8_Current_Setting_Get(ctx, adapterIdx, curDyn) == ADL_OK &&
                 curDyn->count > OD8_GFXCLK_FMAX && curDyn->Od8SettingTable[OD8_GFXCLK_FMAX] > 0) {
-                originalCapMhz = curDyn->Od8SettingTable[OD8_GFXCLK_FMAX];
+                currentCapMhz = curDyn->Od8SettingTable[OD8_GFXCLK_FMAX];
             }
             free(curDyn);
         }
     }
 
-    int currentCapMhz = originalCapMhz;
-    int isThrottlingByScript = 0;
+    /* Sempre usa o padrao de fabrica como teto de recuperacao para nunca ficar preso
+       em um valor reduzido caso o processo anterior tenha sido encerrado no meio do throttle. */
+    int originalCapMhz = defaultClockMhz;
+    int isThrottlingByScript = (currentCapMhz < originalCapMhz);
     ULONGLONG lastUpdateCheck = GetTickCount64();
     ULONGLONG lastOkLog = 0;
 
@@ -756,8 +758,8 @@ int main(void) {
     printf("Monitorando Hotspot (>= %.1f C reduz, < %.1f C recupera). Pressione Ctrl+C para sair.\n\n",
            HOTSPOT_LIMIT_C, HOTSPOT_RECOVER_C);
 
-    WriteLogLine("GPU: %s (adapter %d) | OD8_GFXCLK_FMAX: %d-%d MHz (original=%d, padrao=%d)",
-                 gpuName, adapterIdx, minClockMhz, maxClockMhz, originalCapMhz, defaultClockMhz);
+    WriteLogLine("GPU: %s (adapter %d) | OD8_GFXCLK_FMAX: %d-%d MHz (atual=%d, padrao=%d)",
+                 gpuName, adapterIdx, minClockMhz, maxClockMhz, currentCapMhz, defaultClockMhz);
 
     while (InterlockedCompareExchange(&g_running, 1, 1) == 1) {
         if (GetTickCount64() - lastUpdateCheck >= UPDATE_CHECK_INTERVAL_MS) {
