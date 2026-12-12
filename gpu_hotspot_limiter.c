@@ -2,11 +2,15 @@
 #include <windows.h>
 #include <winhttp.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* ---------------- Versao e auto-update ---------------- */
-#define APP_VERSION              "v1.0.2"
+#define APP_VERSION              "v1.0.3"
+#define LOG_FILE_NAME            "hotspot.log"
+#define LOG_MAX_BYTES            (2L * 1024L * 1024L)
+#define LOG_OK_INTERVAL_MS       (30UL * 1000UL) /* Loga [OK] no arquivo a cada 30s */
 #define GITHUB_API_HOST          L"api.github.com"
 #define GITHUB_LATEST_PATH       L"/repos/desenrolado-s/gpu-hotspot-limiter/releases/latest"
 #define RELEASE_ASSET_NAME       "gpu_hotspot_limiter.exe"
@@ -117,6 +121,50 @@ static PFN_ADL2_Overdrive8_Current_SettingX2_Get pADL2_Overdrive8_Current_Settin
 static PFN_ADL2_Overdrive8_Setting_Set           pADL2_Overdrive8_Setting_Set = NULL;
 
 static volatile LONG g_running = 1;
+static char g_logPath[MAX_PATH + 32] = {0};
+
+static void InitLogPath(void) {
+    char exePath[MAX_PATH] = {0};
+    if (GetModuleFileNameA(NULL, exePath, MAX_PATH) == 0) return;
+
+    char* lastSlash = strrchr(exePath, '\\');
+    if (lastSlash) {
+        *(lastSlash + 1) = '\0';
+        snprintf(g_logPath, sizeof(g_logPath), "%s%s", exePath, LOG_FILE_NAME);
+    } else {
+        snprintf(g_logPath, sizeof(g_logPath), "%s", LOG_FILE_NAME);
+    }
+}
+
+static void WriteLogLine(const char* fmt, ...) {
+    if (g_logPath[0] == '\0') return;
+
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExA(g_logPath, GetFileExInfoStandard, &fad)) {
+        if (fad.nFileSizeHigh > 0 || fad.nFileSizeLow > (DWORD)LOG_MAX_BYTES) {
+            char oldLog[MAX_PATH + 40];
+            snprintf(oldLog, sizeof(oldLog), "%s.old", g_logPath);
+            DeleteFileA(oldLog);
+            MoveFileA(g_logPath, oldLog);
+        }
+    }
+
+    FILE* f = fopen(g_logPath, "a");
+    if (!f) return;
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    fprintf(f, "[%04d-%02d-%02d %02d:%02d:%02d] ",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(f, fmt, args);
+    va_end(args);
+
+    fputc('\n', f);
+    fclose(f);
+}
 
 /* ===================================================================== */
 /*                          Auto-update (GitHub)                         */
@@ -421,6 +469,7 @@ static int CheckForUpdateAndApply(void) {
     }
 
     printf("[UPDATE] Nova versao disponivel: %s (atual: %s). Baixando...\n", remoteTag, APP_VERSION);
+    WriteLogLine("[UPDATE] Nova versao disponivel: %s (atual: %s). Baixando...", remoteTag, APP_VERSION);
 
     char exePath[MAX_PATH] = {0};
     char newPath[MAX_PATH + 8] = {0};
@@ -460,6 +509,7 @@ static int CheckForUpdateAndApply(void) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         printf("[UPDATE] Atualizado para %s! Reiniciando...\n", remoteTag);
+        WriteLogLine("[UPDATE] Atualizado para %s! Reiniciando...", remoteTag);
         return 1;
     }
 
@@ -537,8 +587,6 @@ static int QueryOd8Limits(ADL_CONTEXT_HANDLE ctx, int adapterIdx,
             *outMin     = initList[OD8_GFXCLK_FMAX].minValue;
             *outMax     = initList[OD8_GFXCLK_FMAX].maxValue;
             *outDefault = initList[OD8_GFXCLK_FMAX].defaultValue;
-            printf("[DIAG] adapter %d: Init_SettingX2_Get OK (count=%d, feat0=%d min=%d max=%d def=%d)\n",
-                   adapterIdx, numInitFeatures, initList[0].featureID, *outMin, *outMax, *outDefault);
             free(initList);
             return (*outMin > 0 && *outDefault > 0) ? ADL_OK : -2;
         }
@@ -555,13 +603,10 @@ static int QueryOd8Limits(ADL_CONTEXT_HANDLE ctx, int adapterIdx,
             *outMin     = initDyn.od8SettingTable[OD8_GFXCLK_FMAX].minValue;
             *outMax     = initDyn.od8SettingTable[OD8_GFXCLK_FMAX].maxValue;
             *outDefault = initDyn.od8SettingTable[OD8_GFXCLK_FMAX].defaultValue;
-            printf("[DIAG] adapter %d: Init_Setting_Get OK (count=%d, feat0=%d min=%d max=%d def=%d)\n",
-                   adapterIdx, initDyn.count, initDyn.od8SettingTable[0].featureID,
-                   *outMin, *outMax, *outDefault);
             return (*outMin > 0 && *outDefault > 0) ? ADL_OK : -2;
         }
-        printf("[DIAG] adapter %d: Init_Setting_Get retornou rc=%d (count=%d)\n",
-               adapterIdx, rc, initDyn.count);
+        WriteLogLine("[DIAG] adapter %d: Init_Setting_Get rc=%d (count=%d)",
+                     adapterIdx, rc, initDyn.count);
     }
 
     return -1;
@@ -592,10 +637,6 @@ static int FindOd8AdapterAndLimits(ADL_CONTEXT_HANDLE ctx, char* outName, size_t
 
         int supported = 0, enabled = 0, odVersion = 0;
         int capsRc = pADL2_Overdrive_Caps(ctx, adapters[i].iAdapterIndex, &supported, &enabled, &odVersion);
-        printf("[DIAG] adapter %d: '%s' bus=%d capsRc=%d sup=%d en=%d odVer=%d\n",
-               adapters[i].iAdapterIndex, adapters[i].strAdapterName, adapters[i].iBusNumber,
-               capsRc, supported, enabled, odVersion);
-
         if (capsRc == ADL_OK && supported && odVersion == 8) {
             int qRc = QueryOd8Limits(ctx, adapters[i].iAdapterIndex, outNumFeatures, outMin, outMax, outDefault);
             if (qRc == ADL_OK) {
@@ -640,7 +681,9 @@ int main(void) {
     SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
 
     CleanupOldExecutable();
+    InitLogPath();
     printf("GPU Hotspot Limiter %s\n", APP_VERSION);
+    WriteLogLine("=== GPU Hotspot Limiter %s iniciado ===", APP_VERSION);
 
     if (CheckForUpdateAndApply()) {
         return 0;
@@ -701,12 +744,17 @@ int main(void) {
     int currentCapMhz = originalCapMhz;
     int isThrottlingByScript = 0;
     ULONGLONG lastUpdateCheck = GetTickCount64();
+    ULONGLONG lastOkLog = 0;
 
     printf("GPU detectada: %s (adapter %d)\n", gpuName, adapterIdx);
     printf("Faixa OD8_GFXCLK_FMAX: %d - %d MHz (original atual: %d MHz, padrao: %d MHz)\n",
            minClockMhz, maxClockMhz, originalCapMhz, defaultClockMhz);
+    printf("Log: %s\n", g_logPath);
     printf("Monitorando Hotspot (>= %.1f C reduz, < %.1f C recupera). Pressione Ctrl+C para sair.\n\n",
            HOTSPOT_LIMIT_C, HOTSPOT_RECOVER_C);
+
+    WriteLogLine("GPU: %s (adapter %d) | OD8_GFXCLK_FMAX: %d-%d MHz (original=%d, padrao=%d)",
+                 gpuName, adapterIdx, minClockMhz, maxClockMhz, originalCapMhz, defaultClockMhz);
 
     while (InterlockedCompareExchange(&g_running, 1, 1) == 1) {
         if (GetTickCount64() - lastUpdateCheck >= UPDATE_CHECK_INTERVAL_MS) {
@@ -747,14 +795,24 @@ int main(void) {
                         isThrottlingByScript = (currentCapMhz < originalCapMhz);
                         printf("[AJUSTE] Hotspot: %.1f C | Edge: %.1f C | Clock real: %d MHz | Novo teto: %d MHz\n",
                                hotspotC, edgeC, curGfxClk, currentCapMhz);
+                        WriteLogLine("[AJUSTE] Hotspot: %.1f C | Edge: %.1f C | Clock real: %d MHz | Novo teto: %d MHz",
+                                     hotspotC, edgeC, curGfxClk, currentCapMhz);
                     } else {
                         printf("[ERRO ADL %d] Falha ao ajustar teto para %d MHz (execute como Administrador).\n",
                                rc, desiredCapMhz);
+                        WriteLogLine("[ERRO ADL %d] Falha ao ajustar teto para %d MHz", rc, desiredCapMhz);
                     }
                 } else {
                     printf("[OK] Hotspot: %.1f C | Edge: %.1f C | Clock real: %d MHz | Teto: %d MHz%s\n",
                            hotspotC, edgeC, curGfxClk, currentCapMhz,
                            isThrottlingByScript ? " (limitado)" : "");
+                    ULONGLONG now = GetTickCount64();
+                    if (lastOkLog == 0 || (now - lastOkLog) >= LOG_OK_INTERVAL_MS) {
+                        lastOkLog = now;
+                        WriteLogLine("[OK] Hotspot: %.1f C | Edge: %.1f C | Clock real: %d MHz | Teto: %d MHz%s",
+                                     hotspotC, edgeC, curGfxClk, currentCapMhz,
+                                     isThrottlingByScript ? " (limitado)" : "");
+                    }
                 }
             } else {
                 printf("Aviso: sensor ADL_PMLOG_TEMPERATURE_HOTSPOT nao reportado.\n");
@@ -774,5 +832,6 @@ int main(void) {
     pADL2_Main_Control_Destroy(ctx);
     FreeLibrary(hDll);
     printf("Encerrado com seguranca.\n");
+    WriteLogLine("=== Encerrado com seguranca ===");
     return 0;
 }

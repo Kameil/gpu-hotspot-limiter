@@ -2,3 +2,5 @@
 *.o
 *.obj
 *.pdb
+*.log
+*.log.old
